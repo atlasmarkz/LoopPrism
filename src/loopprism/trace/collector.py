@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import aiosqlite
@@ -99,6 +99,48 @@ class TraceCollector:
                 ON spans(start_time);
             CREATE INDEX IF NOT EXISTS idx_traces_timestamp
                 ON traces(timestamp);
+
+            CREATE TABLE IF NOT EXISTS llm_calls (
+                id TEXT PRIMARY KEY,
+                timestamp DATETIME DEFAULT (datetime('now')),
+                provider TEXT,
+                endpoint TEXT,
+                model TEXT,
+                session_id TEXT,
+                session_id_source TEXT,
+                stream INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'ok',
+                status_code INTEGER,
+                error_type TEXT,
+                error_message TEXT,
+                stop_reason TEXT,
+                request_id TEXT,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                cache_write_1h_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                cost_usd REAL,
+                first_byte_ms REAL,
+                ttft_ms REAL,
+                total_ms REAL,
+                thinking_ms REAL,
+                answer_ms REAL,
+                tool_use_ms REAL,
+                output_tokens_per_s REAL,
+                request_bytes INTEGER,
+                response_bytes INTEGER,
+                request_json TEXT,
+                request_stats TEXT,
+                request_headers TEXT,
+                capture_note TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_llm_calls_timestamp
+                ON llm_calls(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_llm_calls_session
+                ON llm_calls(session_id, timestamp);
         """)
         await self._conn.commit()
         await self._migrate()
@@ -125,12 +167,16 @@ class TraceCollector:
         "error_type": "TEXT",
     }
 
+    # llm_calls columns added after its first release go here.
+    _LLM_CALL_COLUMNS: dict[str, str] = {}
+
     async def _migrate(self) -> None:
-        """Add any missing columns to traces and spans (idempotent)."""
+        """Add any missing columns to traces, spans and llm_calls (idempotent)."""
         assert self._conn is not None
         for table, columns in (
             ("traces", self._TRACE_COLUMNS),
             ("spans", self._SPAN_COLUMNS),
+            ("llm_calls", self._LLM_CALL_COLUMNS),
         ):
             cursor = await self._conn.execute(f"PRAGMA table_info({table})")
             existing = {r["name"] for r in await cursor.fetchall()}
@@ -595,3 +641,139 @@ class TraceCollector:
         )
         await self._conn.commit()
         return cursor.rowcount
+
+    # ------------------------------------------------------------------
+    # LLM API calls (optional capture proxy)
+    # ------------------------------------------------------------------
+
+    # Everything but the request body, which can be megabytes.
+    _LLM_LIST_COLUMNS = (
+        "id, timestamp, provider, endpoint, model, session_id, "
+        "session_id_source, stream, status, status_code, error_type, "
+        "error_message, stop_reason, request_id, input_tokens, output_tokens, "
+        "cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, "
+        "reasoning_tokens, cost_usd, first_byte_ms, ttft_ms, total_ms, "
+        "thinking_ms, answer_ms, tool_use_ms, output_tokens_per_s, "
+        "request_bytes, response_bytes, request_stats, request_headers, "
+        "capture_note, request_json IS NOT NULL AS has_request_body"
+    )
+
+    @staticmethod
+    def _llm_row(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        for key in ("request_stats", "request_headers"):
+            try:
+                d[key] = json.loads(d[key]) if d.get(key) else None
+            except ValueError:
+                d[key] = None
+        if "has_request_body" in d:
+            d["has_request_body"] = bool(d["has_request_body"])
+        d["stream"] = bool(d.get("stream"))
+        return d
+
+    async def insert_llm_call(self, call: dict[str, Any]) -> str:
+        """Store one captured LLM call (keys of ``call`` are column names)."""
+        assert self._conn is not None
+        call = dict(call)
+        call.setdefault("id", str(uuid.uuid4()))
+        cols = list(call)
+        await self._conn.execute(
+            f"INSERT INTO llm_calls ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' * len(cols))})",
+            [call[c] for c in cols],
+        )
+        await self._conn.commit()
+        return call["id"]
+
+    async def list_llm_calls(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        session_id: Optional[str] = None,
+        model: Optional[str] = None,
+        provider: Optional[str] = None,
+        status: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        order: str = "desc",
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Newest calls first (``order='asc'`` for chronological) and the
+        total number matching the filters. Request bodies are left out."""
+        assert self._conn is not None
+        where, params = [], []
+        for column, value in (
+            ("session_id", session_id),
+            ("model", model),
+            ("provider", provider),
+            ("status", status),
+        ):
+            if value:
+                where.append(f"{column} = ?")
+                params.append(value)
+        if since:
+            where.append("timestamp >= ?")
+            params.append(since)
+        if until:
+            where.append("timestamp <= ?")
+            params.append(until)
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        direction = "ASC" if order == "asc" else "DESC"
+
+        cursor = await self._conn.execute(
+            f"SELECT COUNT(*) AS n FROM llm_calls{clause}", params
+        )
+        total = (await cursor.fetchone())["n"]
+        cursor = await self._conn.execute(
+            f"SELECT {self._LLM_LIST_COLUMNS} FROM llm_calls{clause} "
+            f"ORDER BY timestamp {direction}, rowid {direction} "
+            "LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        )
+        return [self._llm_row(r) for r in await cursor.fetchall()], total
+
+    async def get_llm_call(self, call_id: str) -> Optional[dict[str, Any]]:
+        """One call including the parsed request body under ``request``."""
+        assert self._conn is not None
+        cursor = await self._conn.execute(
+            f"SELECT {self._LLM_LIST_COLUMNS}, request_json "
+            "FROM llm_calls WHERE id = ?",
+            (call_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        d = self._llm_row(row)
+        raw = d.pop("request_json", None)
+        try:
+            d["request"] = json.loads(raw) if raw else None
+        except ValueError:
+            d["request"] = None
+        return d
+
+    async def prune_llm_calls(
+        self,
+        max_calls: Optional[int] = None,
+        max_age_days: Optional[int] = None,
+    ) -> int:
+        """Apply retention: drop calls older than ``max_age_days`` and keep
+        only the newest ``max_calls``. Returns the number deleted."""
+        assert self._conn is not None
+        deleted = 0
+        if max_age_days:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+            cursor = await self._conn.execute(
+                "DELETE FROM llm_calls WHERE timestamp < ?",
+                (cutoff.strftime("%Y-%m-%d %H:%M:%S"),),
+            )
+            deleted += cursor.rowcount
+        if max_calls:
+            cursor = await self._conn.execute(
+                """DELETE FROM llm_calls WHERE rowid IN (
+                       SELECT rowid FROM llm_calls
+                       ORDER BY timestamp DESC, rowid DESC
+                       LIMIT -1 OFFSET ?)""",
+                (max_calls,),
+            )
+            deleted += cursor.rowcount
+        await self._conn.commit()
+        return deleted

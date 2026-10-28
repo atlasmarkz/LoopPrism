@@ -28,6 +28,7 @@ from ..trace.collector import TraceCollector
 from ..trace.correlation import DEFAULT_IDLE_SECONDS, RunCorrelator
 from ..utils.logging import logger
 from .http_handler import MCPHttpHandler
+from .llm_proxy import LLMProxy
 
 
 class ProxyServer:
@@ -49,6 +50,7 @@ class ProxyServer:
         collector: Optional[TraceCollector] = None,
         backend_map: Optional[dict[str, str]] = None,
         run_idle_seconds: float = DEFAULT_IDLE_SECONDS,
+        llm_proxy: Optional[LLMProxy] = None,
     ) -> None:
         """
         Args:
@@ -59,7 +61,10 @@ class ProxyServer:
                 e.g. {"github": "https://api.github.com/mcp"}
             run_idle_seconds: Idle gap after which uncorrelated traffic from
                 the same client starts a new run.
+            llm_proxy: Optional LLM API capture proxy. When given, its routes
+                (/v1/*, /llm/*) are mounted ahead of the MCP catch-all.
         """
+        self.llm_proxy = llm_proxy
         self.run_idle_seconds = run_idle_seconds
         self.host = host
         self.port = port
@@ -86,10 +91,14 @@ class ProxyServer:
             client=self._client,
             correlator=RunCorrelator(idle_seconds=self.run_idle_seconds),
         )
+        if self.llm_proxy is not None:
+            await self.llm_proxy.start()
         self._app = self._build_app()
         return self
 
     async def __aexit__(self, *args: object) -> None:
+        if self.llm_proxy is not None:
+            await self.llm_proxy.close()
         if self._handler:
             await self._handler.close()
         if self._client:
@@ -128,6 +137,7 @@ class ProxyServer:
                 self._list_backends,
                 methods=["GET"],
             ),
+            *(self.llm_proxy.routes() if self.llm_proxy else []),
             # Catch-all route for proxying
             Route(
                 "/{path:path}",

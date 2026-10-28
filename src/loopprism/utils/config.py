@@ -80,6 +80,25 @@ class Config:
             _env("LOOPPRISM_RETENTION_DAYS", "30"),
         )
 
+        # --- LLM API capture proxy (opt-in, see docs/llm-capture.md) ---
+        self.llm_capture_enabled: bool = (
+            _env("LOOPPRISM_LLM_CAPTURE", "").lower() in ("1", "true", "yes")
+        )
+        self.llm_store_request_bodies: bool = (
+            _env("LOOPPRISM_LLM_STORE_BODIES", "true").lower()
+            not in ("0", "false", "no")
+        )
+        # 0 = keep everything.
+        self.llm_max_calls: int = int(_env("LOOPPRISM_LLM_MAX_CALLS", "0"))
+        self.llm_retention_days: int = int(
+            _env("LOOPPRISM_LLM_RETENTION_DAYS", "0")
+        )
+        self.llm_upstreams: dict[str, str] = {}
+        for name in ("anthropic", "openai", "chatgpt"):
+            url = _env(f"LOOPPRISM_{name.upper()}_UPSTREAM")
+            if url:
+                self.llm_upstreams[name] = url
+
         # Load config file if it exists (overrides defaults but not env vars)
         config_file = _default_config_dir() / "config.toml"
         if not config_file.exists():
@@ -123,6 +142,25 @@ class Config:
                 "retention_days",
                 self.retention_days,
             )
+
+        llm = data.get("llm", {})
+        if not _env("LOOPPRISM_LLM_CAPTURE"):
+            self.llm_capture_enabled = bool(
+                llm.get("capture", self.llm_capture_enabled)
+            )
+        if not _env("LOOPPRISM_LLM_STORE_BODIES"):
+            self.llm_store_request_bodies = bool(
+                llm.get("store_request_bodies", self.llm_store_request_bodies)
+            )
+        if not _env("LOOPPRISM_LLM_MAX_CALLS"):
+            self.llm_max_calls = int(llm.get("max_calls", self.llm_max_calls))
+        if not _env("LOOPPRISM_LLM_RETENTION_DAYS"):
+            self.llm_retention_days = int(
+                llm.get("retention_days", self.llm_retention_days)
+            )
+        for name, url in (llm.get("upstreams") or {}).items():
+            if not _env(f"LOOPPRISM_{name.upper()}_UPSTREAM"):
+                self.llm_upstreams[name] = url
 
 
 # Singleton

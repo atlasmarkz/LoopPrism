@@ -14,6 +14,7 @@ from ..trace.collector import TraceCollector
 from ..trace.ingest import AgentIngestor
 from .routes_cost import router as cost_router
 from .routes_ingest import router as ingest_router
+from .routes_llm import router as llm_router
 from .routes_mcp import router as mcp_router
 from .routes_traces import router as traces_router
 
@@ -21,12 +22,15 @@ from .routes_traces import router as traces_router
 def create_app(
     collector: TraceCollector,
     dashboard_enabled: bool = True,
+    llm_status: Optional[dict] = None,
 ) -> FastAPI:
     """Create the FastAPI application.
 
     Args:
         collector: TraceCollector instance for data access.
         dashboard_enabled: Whether to serve the built-in dashboard.
+        llm_status: Set when the LLM capture proxy runs in this process:
+            ``{"proxy_port": int, "settings": LLMCaptureSettings}``.
 
     Returns:
         Configured FastAPI application.
@@ -48,12 +52,14 @@ def create_app(
     # Inject collector into app state
     app.state.collector = collector
     app.state.ingestor = AgentIngestor(collector)
+    app.state.llm_status = llm_status
 
     # Register API routers
     app.include_router(traces_router, prefix="/api")
     app.include_router(mcp_router, prefix="/api")
     app.include_router(cost_router, prefix="/api")
     app.include_router(ingest_router, prefix="/api")
+    app.include_router(llm_router, prefix="/api")
 
     # Health check
     @app.get("/api/health")

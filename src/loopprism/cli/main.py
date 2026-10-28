@@ -62,6 +62,27 @@ def proxy(
         "--export-endpoint",
         help="OTLP endpoint for exporting traces.",
     ),
+    llm_capture: bool = typer.Option(
+        config.llm_capture_enabled,
+        "--llm-capture/--no-llm-capture",
+        help="Also record LLM API calls (Anthropic /v1/messages, OpenAI "
+        "/v1/responses, /v1/chat/completions) passing through the proxy.",
+    ),
+    llm_no_bodies: bool = typer.Option(
+        not config.llm_store_request_bodies,
+        "--llm-no-bodies",
+        help="With --llm-capture: do not store request bodies (prompts).",
+    ),
+    llm_max_calls: int = typer.Option(
+        config.llm_max_calls,
+        "--llm-max-calls",
+        help="With --llm-capture: keep only the newest N calls (0 = all).",
+    ),
+    llm_retention_days: int = typer.Option(
+        config.llm_retention_days,
+        "--llm-retention-days",
+        help="With --llm-capture: delete calls older than N days (0 = never).",
+    ),
     verbose: bool = typer.Option(
         False,
         "--verbose",
@@ -88,6 +109,10 @@ def proxy(
     config.dashboard_enabled = not no_dashboard
     config.otlp_endpoint = export_endpoint
     config.verbose = verbose
+    config.llm_capture_enabled = llm_capture
+    config.llm_store_request_bodies = not llm_no_bodies
+    config.llm_max_calls = llm_max_calls
+    config.llm_retention_days = llm_retention_days
 
     setup_logging(verbose=verbose)
 
@@ -117,22 +142,48 @@ def proxy(
         "  Point your MCP clients to "
         f"[bold cyan]http://localhost:{port}/<server>[/]",
     )
-    console.print()
+    if llm_capture:
+        console.print(
+            "  LLM capture on: set ANTHROPIC_BASE_URL="
+            f"[bold cyan]http://localhost:{port}[/] (Claude Code) or "
+            f"OPENAI_BASE_URL=[bold cyan]http://localhost:{port}/v1[/]"
+        )
+        console.print()
 
     async def run() -> None:
         collector = TraceCollector(db_path=db_path_expanded)
         await collector.initialize()
+
+        llm_proxy = None
+        llm_status = None
+        if llm_capture:
+            from ..proxy.llm_proxy import (
+                DEFAULT_UPSTREAMS,
+                LLMCaptureSettings,
+                LLMProxy,
+            )
+
+            llm_settings = LLMCaptureSettings(
+                upstreams={**DEFAULT_UPSTREAMS, **config.llm_upstreams},
+                store_request_bodies=config.llm_store_request_bodies,
+                max_calls=config.llm_max_calls,
+                retention_days=config.llm_retention_days,
+            )
+            llm_proxy = LLMProxy(collector, llm_settings)
+            llm_status = {"proxy_port": port, "settings": llm_settings}
 
         proxy_server = ProxyServer(
             host="127.0.0.1",
             port=port,
             collector=collector,
             run_idle_seconds=config.run_idle_seconds,
+            llm_proxy=llm_proxy,
         )
 
         fastapi_app = create_app(
             collector=collector,
             dashboard_enabled=not no_dashboard,
+            llm_status=llm_status,
         )
 
         # Run proxy and dashboard together
